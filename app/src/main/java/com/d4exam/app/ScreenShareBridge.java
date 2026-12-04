@@ -3,7 +3,6 @@ package com.d4exam.app;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
-import android.os.Build;
 import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
@@ -23,16 +22,19 @@ import android.view.WindowManager;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * MediaProjection capture for the standalone WebView app (no Capacitor).
- * Frames are pushed to the page via MainActivity.evaluateJavascript.
+ * MediaProjection capture for the standalone WebView app.
+ * All heavy work runs off the UI thread to avoid ANR/crashes after user allows share.
  */
 public final class ScreenShareBridge {
   private static final String TAG = "D4ScreenShareBridge";
   private static final int REQ_CAPTURE = 9921;
-  private static final long MIN_FRAME_INTERVAL_MS = 500;
+  private static final long MIN_FRAME_INTERVAL_MS = 800;
 
   public interface Listener {
     void onFrame(String jpegDataUrl, int w, int h, long ts);
@@ -51,13 +53,15 @@ public final class ScreenShareBridge {
   private Handler handler;
   private final AtomicBoolean capturing = new AtomicBoolean(false);
   private final AtomicBoolean keepAlive = new AtomicBoolean(false);
-  private int screenWidth = 720;
-  private int screenHeight = 1280;
+  private final AtomicBoolean starting = new AtomicBoolean(false);
+  private int screenWidth = 360;
+  private int screenHeight = 640;
   private int screenDensity = 320;
   private long lastEmitMs = 0;
-  private String latestJpeg = null;
-  private long latestTs = 0;
+  private volatile String latestJpeg = null;
+  private volatile long latestTs = 0;
   private final Handler mainHandler = new Handler(Looper.getMainLooper());
+  private final ExecutorService bg = Executors.newSingleThreadExecutor();
 
   public ScreenShareBridge(Activity activity) {
     this.activity = activity;
@@ -88,10 +92,15 @@ public final class ScreenShareBridge {
       notifyStart(true, null);
       return;
     }
+    if (!starting.compareAndSet(false, true)) {
+      // already requesting
+      return;
+    }
     ensureMetrics();
     projectionManager =
         (MediaProjectionManager) activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
     if (projectionManager == null) {
+      starting.set(false);
       notifyStart(false, "MediaProjection not available");
       return;
     }
@@ -100,6 +109,7 @@ public final class ScreenShareBridge {
       activity.startActivityForResult(intent, REQ_CAPTURE);
     } catch (Exception e) {
       Log.e(TAG, "start intent", e);
+      starting.set(false);
       notifyStart(false, e.getMessage());
     }
   }
@@ -107,82 +117,101 @@ public final class ScreenShareBridge {
   public boolean handleActivityResult(int requestCode, int resultCode, Intent data) {
     if (requestCode != REQ_CAPTURE) return false;
     if (resultCode != Activity.RESULT_OK || data == null) {
+      starting.set(false);
       notifyStart(false, "Screen share permission denied");
       return true;
     }
+    // Clone intent extras for background use
+    final Intent dataCopy = new Intent(data);
+    final int code = resultCode;
+    bg.execute(() -> {
+      try {
+        startProjectionSafe(code, dataCopy);
+      } catch (Throwable t) {
+        Log.e(TAG, "startProjectionSafe", t);
+        capturing.set(false);
+        notifyStart(false, t.getMessage() != null ? t.getMessage() : "Screen share failed");
+      } finally {
+        starting.set(false);
+      }
+    });
+    return true;
+  }
+
+  private void startProjectionSafe(int resultCode, Intent data) {
+    Context appCtx = activity.getApplicationContext();
+
+    // Foreground service required on modern Android — never block UI thread
     try {
-      // Android 10+/14: FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION must be running first
-      Context appCtx = activity.getApplicationContext();
       ScreenCaptureService.resetReady();
       Intent svc = new Intent(appCtx, ScreenCaptureService.class);
-      try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-          appCtx.startForegroundService(svc);
-        } else {
-          appCtx.startService(svc);
-        }
-      } catch (Exception se) {
-        Log.e(TAG, "startForegroundService", se);
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        appCtx.startForegroundService(svc);
+      } else {
+        appCtx.startService(svc);
       }
-      boolean fgsReady = false;
+      boolean ready = false;
       try {
-        fgsReady = ScreenCaptureService.READY_LATCH.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        ready = ScreenCaptureService.READY_LATCH.await(6, TimeUnit.SECONDS)
             && ScreenCaptureService.FOREGROUND_READY.get();
       } catch (InterruptedException ie) {
         Thread.currentThread().interrupt();
       }
-      if (!fgsReady) {
-        // One more try
-        try {
-          ScreenCaptureService.resetReady();
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            appCtx.startForegroundService(svc);
-          } else {
-            appCtx.startService(svc);
-          }
-          fgsReady = ScreenCaptureService.READY_LATCH.await(4, java.util.concurrent.TimeUnit.SECONDS)
-              && ScreenCaptureService.FOREGROUND_READY.get();
-        } catch (Exception e2) {
-          Log.e(TAG, "FGS retry", e2);
-        }
+      if (!ready) {
+        Log.w(TAG, "FGS not confirmed — continuing carefully");
       }
-      if (!fgsReady) {
-        Log.w(TAG, "FGS not ready — attempting MediaProjection anyway (may fail on API 34+)");
-      }
-
-      if (projectionManager == null) {
-        projectionManager =
-            (MediaProjectionManager) activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
-      }
-      try {
-        mediaProjection = projectionManager.getMediaProjection(resultCode, data);
-      } catch (SecurityException se) {
-        Log.e(TAG, "getMediaProjection", se);
-        notifyStart(false, "Screen capture requires the monitoring notification. Allow notifications and try again.");
-        return true;
-      }
-      if (mediaProjection == null) {
-        notifyStart(false, "Could not create MediaProjection");
-        return true;
-      }
-      mediaProjection.registerCallback(new MediaProjection.Callback() {
-        @Override
-        public void onStop() {
-          capturing.set(false);
-          releaseCapture();
-          if (listener != null) {
-            mainHandler.post(() -> listener.onStopped());
-          }
-        }
-      }, mainHandler);
-      startCapture();
-      keepAlive.set(true);
-      notifyStart(capturing.get(), capturing.get() ? null : "Capture failed to start");
-    } catch (Exception e) {
-      Log.e(TAG, "handleActivityResult", e);
-      notifyStart(false, e.getMessage());
+    } catch (Throwable se) {
+      Log.e(TAG, "FGS start", se);
     }
-    return true;
+
+    if (projectionManager == null) {
+      projectionManager =
+          (MediaProjectionManager) activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+    }
+    if (projectionManager == null) {
+      notifyStart(false, "MediaProjection not available");
+      return;
+    }
+
+    MediaProjection mp;
+    try {
+      mp = projectionManager.getMediaProjection(resultCode, data);
+    } catch (SecurityException se) {
+      Log.e(TAG, "getMediaProjection security", se);
+      notifyStart(false, "Allow notifications, then try screen share again.");
+      return;
+    } catch (Throwable t) {
+      Log.e(TAG, "getMediaProjection", t);
+      notifyStart(false, t.getMessage());
+      return;
+    }
+    if (mp == null) {
+      notifyStart(false, "Could not create MediaProjection");
+      return;
+    }
+
+    mediaProjection = mp;
+    try {
+      mediaProjection.registerCallback(
+          new MediaProjection.Callback() {
+            @Override
+            public void onStop() {
+              capturing.set(false);
+              releaseDisplayOnly();
+              if (listener != null) {
+                mainHandler.post(() -> listener.onStopped());
+              }
+            }
+          },
+          mainHandler);
+    } catch (Throwable ignored) {
+    }
+
+    ensureMetrics();
+    startCapture();
+    keepAlive.set(true);
+    boolean ok = capturing.get();
+    notifyStart(ok, ok ? null : "Capture failed to start");
   }
 
   public void stop(boolean force) {
@@ -192,6 +221,7 @@ public final class ScreenShareBridge {
     }
     keepAlive.set(false);
     capturing.set(false);
+    starting.set(false);
     releaseCapture();
     if (mediaProjection != null) {
       try {
@@ -201,7 +231,9 @@ public final class ScreenShareBridge {
       mediaProjection = null;
     }
     try {
-      activity.getApplicationContext().stopService(new Intent(activity.getApplicationContext(), ScreenCaptureService.class));
+      activity
+          .getApplicationContext()
+          .stopService(new Intent(activity.getApplicationContext(), ScreenCaptureService.class));
       ScreenCaptureService.FOREGROUND_READY.set(false);
     } catch (Exception ignored) {
     }
@@ -218,111 +250,110 @@ public final class ScreenShareBridge {
       WindowManager wm = activity.getWindowManager();
       DisplayMetrics metrics = new DisplayMetrics();
       wm.getDefaultDisplay().getRealMetrics(metrics);
-      screenWidth = Math.max(360, metrics.widthPixels);
-      screenHeight = Math.max(640, metrics.heightPixels);
-      // Cap resolution for performance
-      int maxW = 480;
-      if (screenWidth > maxW) {
-        float scale = maxW / (float) screenWidth;
-        screenWidth = maxW;
-        screenHeight = Math.max(480, Math.round(screenHeight * scale));
-      }
-      // Even smaller on very low-memory devices
-      try {
-        Runtime rt = Runtime.getRuntime();
-        long free = rt.maxMemory() - (rt.totalMemory() - rt.freeMemory());
-        if (free < 48L * 1024L * 1024L) {
-          screenWidth = Math.min(screenWidth, 360);
-          screenHeight = Math.min(screenHeight, 640);
-        }
-      } catch (Exception ignored) {}
-      screenDensity = metrics.densityDpi;
+      int w = Math.max(360, metrics.widthPixels);
+      int h = Math.max(640, metrics.heightPixels);
+      // Keep capture tiny — prevents OOM crashes on mid-range phones
+      int maxW = 360;
+      float scale = Math.min(1f, maxW / (float) w);
+      screenWidth = Math.max(240, Math.round(w * scale));
+      screenHeight = Math.max(400, Math.round(h * scale));
+      screenDensity = Math.max(160, metrics.densityDpi / 2);
     } catch (Exception e) {
       Log.w(TAG, "metrics", e);
+      screenWidth = 360;
+      screenHeight = 640;
+      screenDensity = 240;
     }
   }
 
   private void startCapture() {
     try {
-    releaseDisplayOnly();
-    ensureMetrics();
-    if (handlerThread == null) {
-      handlerThread = new HandlerThread("d4-screen-capture");
-      handlerThread.start();
-      handler = new Handler(handlerThread.getLooper());
-    }
-    imageReader =
-        ImageReader.newInstance(screenWidth, screenHeight, PixelFormat.RGBA_8888, 2);
-    imageReader.setOnImageAvailableListener(
-        reader -> {
-          Image image = null;
-          try {
-            image = reader.acquireLatestImage();
-            if (image == null) return;
-            long now = System.currentTimeMillis();
-            if (now - lastEmitMs < MIN_FRAME_INTERVAL_MS) return;
-            lastEmitMs = now;
-            Image.Plane[] planes = image.getPlanes();
-            if (planes == null || planes.length == 0) return;
-            ByteBuffer buffer = planes[0].getBuffer();
-            int pixelStride = planes[0].getPixelStride();
-            int rowStride = planes[0].getRowStride();
-            int rowPadding = rowStride - pixelStride * screenWidth;
-            int bmpW = screenWidth + Math.max(0, rowPadding / Math.max(1, pixelStride));
-            Bitmap bitmap = null;
-            Bitmap cropped = null;
+      releaseDisplayOnly();
+      ensureMetrics();
+      if (handlerThread == null) {
+        handlerThread = new HandlerThread("d4-screen-capture");
+        handlerThread.start();
+        handler = new Handler(handlerThread.getLooper());
+      }
+      imageReader =
+          ImageReader.newInstance(screenWidth, screenHeight, PixelFormat.RGBA_8888, 2);
+      imageReader.setOnImageAvailableListener(
+          reader -> {
+            Image image = null;
             try {
-              bitmap = Bitmap.createBitmap(bmpW, screenHeight, Bitmap.Config.ARGB_8888);
-              buffer.rewind();
-              bitmap.copyPixelsFromBuffer(buffer);
-              cropped = Bitmap.createBitmap(bitmap, 0, 0, screenWidth, screenHeight);
-            } catch (OutOfMemoryError oom) {
-              Log.e(TAG, "OOM frame", oom);
-              if (bitmap != null) try { bitmap.recycle(); } catch (Exception ignored) {}
-              return;
-            }
-            if (cropped != bitmap && bitmap != null) {
-              try { bitmap.recycle(); } catch (Exception ignored) {}
-            }
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            try {
-              cropped.compress(Bitmap.CompressFormat.JPEG, 40, baos);
-            } finally {
-              try { cropped.recycle(); } catch (Exception ignored) {}
-            }
-            String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
-            String dataUrl = "data:image/jpeg;base64," + b64;
-            latestJpeg = dataUrl;
-            latestTs = now;
-            if (listener != null) {
-              final int w = screenWidth;
-              final int h = screenHeight;
-              mainHandler.post(() -> listener.onFrame(dataUrl, w, h, now));
-            }
-          } catch (Exception e) {
-            Log.w(TAG, "frame", e);
-          } finally {
-            if (image != null) {
+              image = reader.acquireLatestImage();
+              if (image == null) return;
+              long now = System.currentTimeMillis();
+              if (now - lastEmitMs < MIN_FRAME_INTERVAL_MS) return;
+              lastEmitMs = now;
+              Image.Plane[] planes = image.getPlanes();
+              if (planes == null || planes.length == 0) return;
+              ByteBuffer buffer = planes[0].getBuffer();
+              int pixelStride = planes[0].getPixelStride();
+              int rowStride = planes[0].getRowStride();
+              int rowPadding = rowStride - pixelStride * screenWidth;
+              int bmpW = screenWidth + Math.max(0, rowPadding / Math.max(1, pixelStride));
+              Bitmap bitmap = null;
+              Bitmap cropped = null;
               try {
-                image.close();
-              } catch (Exception ignored) {
+                bitmap = Bitmap.createBitmap(bmpW, screenHeight, Bitmap.Config.ARGB_8888);
+                buffer.rewind();
+                bitmap.copyPixelsFromBuffer(buffer);
+                cropped = Bitmap.createBitmap(bitmap, 0, 0, screenWidth, screenHeight);
+              } catch (OutOfMemoryError oom) {
+                Log.e(TAG, "OOM frame", oom);
+                if (bitmap != null) {
+                  try {
+                    bitmap.recycle();
+                  } catch (Exception ignored) {
+                  }
+                }
+                return;
+              }
+              if (cropped != bitmap && bitmap != null) {
+                try {
+                  bitmap.recycle();
+                } catch (Exception ignored) {
+                }
+              }
+              ByteArrayOutputStream baos = new ByteArrayOutputStream();
+              try {
+                cropped.compress(Bitmap.CompressFormat.JPEG, 35, baos);
+              } finally {
+                try {
+                  cropped.recycle();
+                } catch (Exception ignored) {
+                }
+              }
+              String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+              String dataUrl = "data:image/jpeg;base64," + b64;
+              latestJpeg = dataUrl;
+              latestTs = now;
+              // Do not push huge base64 into WebView — JS polls getLatestJpeg()
+            } catch (Exception e) {
+              Log.w(TAG, "frame", e);
+            } finally {
+              if (image != null) {
+                try {
+                  image.close();
+                } catch (Exception ignored) {
+                }
               }
             }
-          }
-        },
-        handler);
+          },
+          handler);
 
-    virtualDisplay =
-        mediaProjection.createVirtualDisplay(
-            "d4exam-share",
-            screenWidth,
-            screenHeight,
-            screenDensity,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader.getSurface(),
-            null,
-            handler);
-    capturing.set(virtualDisplay != null);
+      virtualDisplay =
+          mediaProjection.createVirtualDisplay(
+              "d4exam-share",
+              screenWidth,
+              screenHeight,
+              screenDensity,
+              DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+              imageReader.getSurface(),
+              null,
+              handler);
+      capturing.set(virtualDisplay != null);
     } catch (Throwable e) {
       Log.e(TAG, "startCapture failed", e);
       capturing.set(false);
