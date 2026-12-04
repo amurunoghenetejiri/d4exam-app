@@ -147,8 +147,7 @@ public final class ScreenShareBridge {
         }
       }
       if (!fgsReady) {
-        notifyStart(false, "Could not start screen monitoring notification. Allow notifications for D4EXAM, then try again.");
-        return true;
+        Log.w(TAG, "FGS not ready — attempting MediaProjection anyway (may fail on API 34+)");
       }
 
       if (projectionManager == null) {
@@ -222,12 +221,21 @@ public final class ScreenShareBridge {
       screenWidth = Math.max(360, metrics.widthPixels);
       screenHeight = Math.max(640, metrics.heightPixels);
       // Cap resolution for performance
-      int maxW = 720;
+      int maxW = 480;
       if (screenWidth > maxW) {
         float scale = maxW / (float) screenWidth;
         screenWidth = maxW;
-        screenHeight = Math.max(640, Math.round(screenHeight * scale));
+        screenHeight = Math.max(480, Math.round(screenHeight * scale));
       }
+      // Even smaller on very low-memory devices
+      try {
+        Runtime rt = Runtime.getRuntime();
+        long free = rt.maxMemory() - (rt.totalMemory() - rt.freeMemory());
+        if (free < 48L * 1024L * 1024L) {
+          screenWidth = Math.min(screenWidth, 360);
+          screenHeight = Math.min(screenHeight, 640);
+        }
+      } catch (Exception ignored) {}
       screenDensity = metrics.densityDpi;
     } catch (Exception e) {
       Log.w(TAG, "metrics", e);
@@ -235,6 +243,7 @@ public final class ScreenShareBridge {
   }
 
   private void startCapture() {
+    try {
     releaseDisplayOnly();
     ensureMetrics();
     if (handlerThread == null) {
@@ -259,15 +268,28 @@ public final class ScreenShareBridge {
             int pixelStride = planes[0].getPixelStride();
             int rowStride = planes[0].getRowStride();
             int rowPadding = rowStride - pixelStride * screenWidth;
-            Bitmap bitmap =
-                Bitmap.createBitmap(
-                    screenWidth + rowPadding / pixelStride, screenHeight, Bitmap.Config.ARGB_8888);
-            bitmap.copyPixelsFromBuffer(buffer);
-            Bitmap cropped = Bitmap.createBitmap(bitmap, 0, 0, screenWidth, screenHeight);
-            if (cropped != bitmap) bitmap.recycle();
+            int bmpW = screenWidth + Math.max(0, rowPadding / Math.max(1, pixelStride));
+            Bitmap bitmap = null;
+            Bitmap cropped = null;
+            try {
+              bitmap = Bitmap.createBitmap(bmpW, screenHeight, Bitmap.Config.ARGB_8888);
+              buffer.rewind();
+              bitmap.copyPixelsFromBuffer(buffer);
+              cropped = Bitmap.createBitmap(bitmap, 0, 0, screenWidth, screenHeight);
+            } catch (OutOfMemoryError oom) {
+              Log.e(TAG, "OOM frame", oom);
+              if (bitmap != null) try { bitmap.recycle(); } catch (Exception ignored) {}
+              return;
+            }
+            if (cropped != bitmap && bitmap != null) {
+              try { bitmap.recycle(); } catch (Exception ignored) {}
+            }
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            cropped.compress(Bitmap.CompressFormat.JPEG, 55, baos);
-            cropped.recycle();
+            try {
+              cropped.compress(Bitmap.CompressFormat.JPEG, 40, baos);
+            } finally {
+              try { cropped.recycle(); } catch (Exception ignored) {}
+            }
             String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
             String dataUrl = "data:image/jpeg;base64," + b64;
             latestJpeg = dataUrl;
@@ -301,6 +323,11 @@ public final class ScreenShareBridge {
             null,
             handler);
     capturing.set(virtualDisplay != null);
+    } catch (Throwable e) {
+      Log.e(TAG, "startCapture failed", e);
+      capturing.set(false);
+      releaseDisplayOnly();
+    }
   }
 
   private void releaseDisplayOnly() {
