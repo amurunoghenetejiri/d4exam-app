@@ -833,6 +833,15 @@ public class MainActivity extends AppCompatActivity {
                         evalJs("try{window.dispatchEvent(new CustomEvent('d4-screenshare-start',{detail:{active:false,error:'bridge missing'}}));}catch(e){}");
                         return;
                     }
+                    // Notification permission required for the ongoing status-bar monitoring service
+                    if (Build.VERSION.SDK_INT >= 33
+                        && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.POST_NOTIFICATIONS)
+                            != PackageManager.PERMISSION_GRANTED) {
+                        ActivityCompat.requestPermissions(
+                            MainActivity.this,
+                            new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                            REQ_PERMS);
+                    }
                     screenShareStartPending = true;
                     screenShare.start();
                 }

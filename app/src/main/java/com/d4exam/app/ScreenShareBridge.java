@@ -3,6 +3,7 @@ package com.d4exam.app;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Build;
 import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
@@ -110,11 +111,57 @@ public final class ScreenShareBridge {
       return true;
     }
     try {
+      // Android 10+/14: FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION must be running first
+      Context appCtx = activity.getApplicationContext();
+      ScreenCaptureService.resetReady();
+      Intent svc = new Intent(appCtx, ScreenCaptureService.class);
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          appCtx.startForegroundService(svc);
+        } else {
+          appCtx.startService(svc);
+        }
+      } catch (Exception se) {
+        Log.e(TAG, "startForegroundService", se);
+      }
+      boolean fgsReady = false;
+      try {
+        fgsReady = ScreenCaptureService.READY_LATCH.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            && ScreenCaptureService.FOREGROUND_READY.get();
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
+      }
+      if (!fgsReady) {
+        // One more try
+        try {
+          ScreenCaptureService.resetReady();
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            appCtx.startForegroundService(svc);
+          } else {
+            appCtx.startService(svc);
+          }
+          fgsReady = ScreenCaptureService.READY_LATCH.await(4, java.util.concurrent.TimeUnit.SECONDS)
+              && ScreenCaptureService.FOREGROUND_READY.get();
+        } catch (Exception e2) {
+          Log.e(TAG, "FGS retry", e2);
+        }
+      }
+      if (!fgsReady) {
+        notifyStart(false, "Could not start screen monitoring notification. Allow notifications for D4EXAM, then try again.");
+        return true;
+      }
+
       if (projectionManager == null) {
         projectionManager =
             (MediaProjectionManager) activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
       }
-      mediaProjection = projectionManager.getMediaProjection(resultCode, data);
+      try {
+        mediaProjection = projectionManager.getMediaProjection(resultCode, data);
+      } catch (SecurityException se) {
+        Log.e(TAG, "getMediaProjection", se);
+        notifyStart(false, "Screen capture requires the monitoring notification. Allow notifications and try again.");
+        return true;
+      }
       if (mediaProjection == null) {
         notifyStart(false, "Could not create MediaProjection");
         return true;
@@ -153,6 +200,11 @@ public final class ScreenShareBridge {
       } catch (Exception ignored) {
       }
       mediaProjection = null;
+    }
+    try {
+      activity.getApplicationContext().stopService(new Intent(activity.getApplicationContext(), ScreenCaptureService.class));
+      ScreenCaptureService.FOREGROUND_READY.set(false);
+    } catch (Exception ignored) {
     }
   }
 
