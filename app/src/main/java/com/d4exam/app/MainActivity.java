@@ -76,6 +76,8 @@ public class MainActivity extends AppCompatActivity {
     private int urlIndex = 0;
     private boolean pageOk = false;
     private CancellationSignal biometricCancel;
+    private ScreenShareBridge screenShare;
+    private boolean screenShareStartPending = false;
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
@@ -87,6 +89,20 @@ public class MainActivity extends AppCompatActivity {
             FrameLayout root = buildUi();
             setContentView(root);
             setupWebView();
+            screenShare = new ScreenShareBridge(this);
+            screenShare.setListener(new ScreenShareBridge.Listener() {
+                @Override public void onFrame(String jpegDataUrl, int w, int h, long ts) {
+                    pushScreenFrame(jpegDataUrl, w, h, ts);
+                }
+                @Override public void onStopped() {
+                    evalJs("try{window.dispatchEvent(new CustomEvent('d4-screenshare-stopped'));}catch(e){}");
+                }
+                @Override public void onStartResult(boolean active, String error) {
+                    screenShareStartPending = false;
+                    String err = error == null ? "" : error.replace("\\", "\\\\").replace("'", "\\'");
+                    evalJs("try{window.dispatchEvent(new CustomEvent('d4-screenshare-start',{detail:{active:" + (active ? "true" : "false") + ",error:'" + err + "'}}));}catch(e){}");
+                }
+            });
             requestStartupPermissions();
             loadApp();
         } catch (Throwable t) {
@@ -690,9 +706,26 @@ public class MainActivity extends AppCompatActivity {
     }
 
 
+
+    private void pushScreenFrame(String jpeg, int w, int h, long ts) {
+        // Do NOT inject base64 into the WebView (causes severe lag). JS polls getLatestScreenFrame().
+        evalJs("try{window.__d4NativeScreenTs=" + ts + ";window.__d4NativeScreenW=" + w
+            + ";window.__d4NativeScreenH=" + h
+            + ";window.dispatchEvent(new CustomEvent('d4-screenshare-frame',{detail:{ts:" + ts + ",w:" + w + ",h:" + h + "}}));}catch(e){}");
+    }
+
+    private void evalJs(String js) {
+        try {
+            if (web != null) web.evaluateJavascript(js, null);
+        } catch (Throwable ignored) {}
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (screenShare != null && screenShare.handleActivityResult(requestCode, resultCode, data)) {
+            return;
+        }
         if (requestCode == REQ_FILE) {
             Uri[] results = null;
             try {
@@ -781,5 +814,51 @@ public class MainActivity extends AppCompatActivity {
                 }
             });
         }
+
+        @JavascriptInterface
+        public boolean isScreenShareAvailable() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean isScreenShareActive() {
+            return screenShare != null && screenShare.isActive();
+        }
+
+        @JavascriptInterface
+        public void startScreenShare() {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    if (screenShare == null) {
+                        evalJs("try{window.dispatchEvent(new CustomEvent('d4-screenshare-start',{detail:{active:false,error:'bridge missing'}}));}catch(e){}");
+                        return;
+                    }
+                    screenShareStartPending = true;
+                    screenShare.start();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void stopScreenShare() {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    if (screenShare != null) screenShare.stop(true);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void setScreenShareKeepAlive(boolean hold) {
+            if (screenShare != null) screenShare.setKeepAlive(hold);
+        }
+
+        @JavascriptInterface
+        public String getLatestScreenFrame() {
+            if (screenShare == null) return "";
+            String j = screenShare.getLatestJpeg();
+            return j == null ? "" : j;
+        }
+
     }
 }
