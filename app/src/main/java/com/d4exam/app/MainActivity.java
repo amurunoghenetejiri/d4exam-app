@@ -56,8 +56,9 @@ import java.util.concurrent.Executor;
 public class MainActivity extends AppCompatActivity {
 
     private static final String[] APP_URLS = new String[] {
-        "https://d4exam-platform.vercel.app",
-        "https://d4exam.name.ng"
+        "https://www.d4exam.name.ng",
+        "https://d4exam.name.ng",
+        "https://d4exam-platform.vercel.app"
     };
     private static final int COLOR_NAVY = Color.parseColor("#0b1b3a");
     private static final int REQ_PERMS = 4401;
@@ -639,16 +640,33 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void notifyJs(boolean ok, String code, String message) {
+        final boolean success = ok;
         final String js = "try{if(window.__d4FpResult)window.__d4FpResult("
             + (ok ? "true" : "false") + ","
             + jsonStr(code) + ","
             + jsonStr(message) + ");}catch(e){}";
+        // Always clear lock flags on success so the navy unlock screen cannot stick
+        final String clearLock = success
+            ? "(function(){try{"
+              + "window.localStorage.removeItem('d4_fp_locked_v1');"
+              + "window.sessionStorage.removeItem('d4_fp_bg_at_v1');"
+              + "window.sessionStorage.setItem('d4_fp_session_unlocked_v1','1');"
+              + "window.sessionStorage.setItem('d4_web_app_pw_unlocked_v1','1');"
+              + "document.documentElement.removeAttribute('data-d4-unlock-inert');"
+              + "window.dispatchEvent(new Event('d4-session-refresh'));"
+              + "window.dispatchEvent(new Event('d4-fp-unlocked'));"
+              + "}catch(e){}})();"
+            : null;
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 try {
                     if (web != null) {
                         web.evaluateJavascript(js, null);
+                        if (clearLock != null) {
+                            web.evaluateJavascript(clearLock, null);
+                        }
+                        hideSplash();
                     }
                 } catch (Throwable ignored) {
                 }
